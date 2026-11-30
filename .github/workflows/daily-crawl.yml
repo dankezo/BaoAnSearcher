@@ -67,13 +67,24 @@ jobs:
       - run: python -m playwright install --with-deps chromium
         if: (matrix.source == 'tenders' || matrix.source == 'ycbg') && contains(env.CRAWL_ONLY, matrix.source)
       - name: Verify YCBG fallback before updating data
+        id: ycbg_tests
         if: matrix.source == 'ycbg' && contains(env.CRAWL_ONLY, matrix.source)
-        run: python -m unittest tests.test_ycbg_fallback tests.test_ycbg_cloud tests.test_ycbg tests.test_ycbg_publish -q
+        run: python -m unittest tests.test_ycbg_fallback tests.test_ycbg_cloud tests.test_ycbg tests.test_ycbg_publish tests.test_ycbg_reconcile -q
       - name: Verify MSC browser cooldown before updating data
         if: matrix.source == 'tenders' && contains(env.CRAWL_ONLY, matrix.source)
         run: python -m unittest tests.test_msc_browser_retry -q
       - run: python scripts/crawl_ycbg.py --publish --daily
         if: matrix.source == 'ycbg' && contains(env.CRAWL_ONLY, matrix.source)
+      - name: Restore RFQ screening cache
+        if: ${{ !cancelled() && steps.ycbg_tests.outcome == 'success' }}
+        uses: actions/cache@v4
+        with:
+          path: data/ycbg-screening
+          key: ycbg-screen-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ycbg-screen-v1-
+      - name: Reconcile active medicine RFQs without title keywords
+        if: ${{ !cancelled() && steps.ycbg_tests.outcome == 'success' }}
+        run: python scripts/reconcile_ycbg.py
       - name: Verify DAV before updating data
         if: matrix.source == 'dav' && contains(env.CRAWL_ONLY, matrix.source)
         run: python -m unittest tests.test_dav_daily -q
