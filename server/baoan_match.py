@@ -39,8 +39,15 @@ _ALIASES = {
 }
 
 
+def _canonical_ingredient(text: str) -> str:
+    value = fold(text or '')
+    value = re.sub(r'\bpyridoxin(?:e)?\s+(?:hydro(?:ch|c)lorid(?:e)?|hcl)\b', 'vitamin b6', value)
+    value = re.sub(r'\b(?:magnessi|magnesium)\s+lactat(?:e)?\s+dihydrat(?:e)?\b', 'magnesi lactat dihydrat', value)
+    return value
+
+
 def _stems(inn: str) -> list[str]:
-    text = _PAREN.sub(" ", str(inn or ""))
+    text = _PAREN.sub(" ", _canonical_ingredient(inn))
     text = _STRENGTH.sub(" ", text)
     parts = re.split(r"\s*[;/+|,]\s*", text)
     stems = []
@@ -250,6 +257,7 @@ def catalog() -> tuple[dict, ...]:
             continue
         rows.append({
             "stems": stems,
+            "doses": _component_doses(item.get("inn"), item.get("strength")),
             "form": _family(item.get("dosage_form") or ""),
             "route": _route(item.get("route") or ""),
             "strength": _strengths(f"{item.get('strength') or ''} {item.get('inn') or ''}"),
@@ -267,8 +275,23 @@ def catalog() -> tuple[dict, ...]:
     return tuple(rows)
 
 
+def _component_doses(inn, dose):
+    names = re.split(r'[+;]', _PAREN.sub(' ', inn or ''))
+    amounts = re.split(r'[+;]', dose or '')
+    if len(names) < 2 or len(names) != len(amounts):
+        return None
+    pairs = {}
+    for name, amount in zip(names, amounts):
+        keys = _stems(name)
+        values = _strengths(amount)
+        if len(keys) != 1 or len(values) != 1 or keys[0] in pairs:
+            return None
+        pairs[keys[0]] = next(iter(values))
+    return pairs
+
+
 def _lot_blob(lot: dict) -> tuple[str, str, str, set]:
-    blob = fold(f"{lot.get('tenHoatChat') or ''} {lot.get('lotName') or ''} {lot.get('nongDo') or ''}")
+    blob = _canonical_ingredient(f"{lot.get('tenHoatChat') or ''} {lot.get('lotName') or ''} {lot.get('nongDo') or ''}")
     blob = re.sub(r"[^a-z0-9 ]+", " ", blob)
     blob = re.sub(r"\s+", " ", blob)
     blob = " ".join(_ALIASES.get(word, word) for word in blob.split())
@@ -282,6 +305,7 @@ def classify_lot(lot: dict) -> tuple[str | None, list[dict]]:
     """Return exact/near/None and the Bảo An products behind that level."""
     blob, form, route, strength = _lot_blob(lot if isinstance(lot, dict) else {})
     tokens = set(_TOKEN.findall(blob))
+    doses = _component_doses(lot.get("tenHoatChat"), lot.get("nongDo")) if isinstance(lot, dict) else None
     exact = []
     near = []
     for item in catalog():
@@ -292,6 +316,8 @@ def classify_lot(lot: dict) -> tuple[str | None, list[dict]]:
         item_route = item.get("route") or ""
         route_ok = route == item_route if route and item_route else None
         strength_ok = strength == item["strength"] if strength and item["strength"] else None
+        if strength_ok and doses and item.get("doses") and item["doses"].keys() <= doses.keys():
+            strength_ok = doses == item["doses"]
         group_ok = _group_ok(lot.get("groupMedicine") or lot.get("nhomTCKT") or lot.get("group") or "", item.get("group") or "")
         if str(lot.get("medicines")) == "1" and _tender_group(item.get("group") or ""):
             group_ok = False

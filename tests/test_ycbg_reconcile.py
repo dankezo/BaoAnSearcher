@@ -4,7 +4,7 @@ from scripts.reconcile_ycbg import inventory, is_medicine
 
 class ReconcileTest(unittest.TestCase):
     def test_no_title_gate_and_full_inventory(self):
-        rows = [{'id': str(i), 'notifyNo': 'RQ'+str(i), 'name': title, 'bidCloseDate': '2026-12-07'} for i,title in enumerate(['Mua thuốc năm 2027-2028','Khảo sát giá năm 2027'])]
+        rows = [{'id': str(i), 'notifyNo': 'RQ'+str(i), 'name': title, 'bidForm':'THUOC', 'bidCloseDate': '2026-12-07'} for i,title in enumerate(['Mua thuốc năm 2027-2028','Khảo sát giá năm 2027'])]
         def search(body):
             self.assertEqual(body['query'][0]['keyWord'], '')
             self.assertEqual(body['query'][0]['filters'][-1]['fieldName'], 'bidCloseDate')

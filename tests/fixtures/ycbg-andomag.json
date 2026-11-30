@@ -1,0 +1,11 @@
+{
+  "lot": {"medicineCode":"G1.877","tenHoatChat":"Vitamin B6 + Magnesi lactat dihydrat","nongDo":"5mg + 500mg","dangBaoChe":"Viên","duongDung":"Uống","groupMedicine":"N4"},
+  "cases": [
+    {"fields":{},"level":"exact"},
+    {"fields":{"medicineCode":"G1.876","groupMedicine":"N2"},"level":null},
+    {"fields":{"tenHoatChat":"Magnesium lactate dihydrate + Vitamin B6","nongDo":"500mg + 5mg"},"level":"exact"},
+    {"fields":{"nongDo":"500mg + 5mg"},"level":"near"},
+    {"fields":{"tenHoatChat":"Vitamin B12 + Magnesi lactat dihydrat"},"level":null},
+    {"fields":{"tenHoatChat":"Vitamin B6 + Magnesi citrat"},"level":null}
+  ]
+}

@@ -132,15 +132,19 @@ export class CrawlBudget extends DurableObject {
  async ycbgSearch(request) {
   let input;try{input=await request.json()}catch{return new Response('Invalid JSON',{status:400})}
   if(!Number.isInteger(input.page)||input.page<0||input.page>999)return new Response('Invalid page',{status:400});
-  const key='ycbg:page:'+input.page,cached=this.ctx.storage.kv.get(key);
+  const active=input.profile==='active-v1'||input.profile==='medicine-v1';
+  if(input.profile!==undefined&&(!active||typeof input.since!=='string'||!/^\d{4}-\d\d-\d\dT00:00:00\.000Z$/.test(input.since)))return new Response('Invalid inventory scope',{status:400});
+  const key=(active?'ycbg:'+input.profile+':'+input.since+':':'ycbg:page:')+input.page,cached=this.ctx.storage.kv.get(key);
   if(!input.fresh&&cached?.expires>Date.now())return Response.json(cached.data,{headers:{'X-Crawl-Cache':'hit','X-Crawl-Budget-Ms':String(this.total())}});
   const body=structuredClone(YCBG_PAGE_PAYLOAD);body.pageNumber=input.page;
+  if(input.profile==='medicine-v1')body.query[0].filters.push({fieldName:'bidForm',searchType:'in',fieldValues:['THUOC']});
+  if(active){body.query[0].keyWord='';body.query[0].filters.push({fieldName:'bidCloseDate',searchType:'range',from:input.since,to:null});}
   const script=`(()=>{const wanted=${JSON.stringify(body)};let started=false;const finish=value=>{if(document.getElementById('baoan-ycbg-search-result'))return;const e=document.createElement('pre');e.id='baoan-ycbg-search-result';e.textContent=JSON.stringify(value);document.body.appendChild(e)};setTimeout(()=>finish({error:'timeout'}),35000);const poll=setInterval(()=>{const v=Array.from(document.querySelectorAll('[id]')).map(e=>e.__vue__).find(v=>v&&typeof v.axiosSearch==='function');if(!v||started||typeof axios==='undefined')return;started=true;clearInterval(poll);axios.interceptors.response.use(r=>{let sent;try{sent=JSON.parse(r.config.data);if(Array.isArray(sent))sent=sent[0]}catch{return r}if(r.config.url.split('?')[0]===v.elasticSearch&&Number(sent.pageNumber)===wanted.pageNumber&&Number(sent.pageSize)===Number(wanted.pageSize)&&JSON.stringify(sent.query)===JSON.stringify(wanted.query))finish({status:r.status,page:r.data&&r.data.page});return r},err=>{if(err.config&&err.config.url.split('?')[0]===v.elasticSearch)finish({error:'search_http_error'});return Promise.reject(err)});v.quickSearchPayload.pageSize=wanted.pageSize;v.currentPage=wanted.pageNumber;v.axiosSearch(wanted)},250)})()`;
   const id=crypto.randomUUID(),result=await this.browserAction(id,YCBG_URL,script,'#baoan-ycbg-search-result');
   if(result.error)return result.error;
   const parsed=readPre(result.content,'baoan-ycbg-search-result');
   if(parsed?.status!==200||!Array.isArray(parsed.page?.content)||!Number.isInteger(parsed.page.totalPages)||!Number.isInteger(parsed.page.totalElements)||parsed.page.totalPages>1000||parsed.page.content.some(row=>!String(row.notifyNo||'').startsWith('RQ')||!String(row.id||'').match(/^[a-zA-Z0-9-]{1,64}$/)))return Response.json({error:'invalid_ycbg_source_response'},{status:502});
-  const data={page:parsed.page};this.ctx.storage.kv.put(key,{expires:Date.now()+1800000,data});
+  const data=active?{page:parsed.page,profile:input.profile,since:input.since}:{page:parsed.page};this.ctx.storage.kv.put(key,{expires:Date.now()+1800000,data});
   return Response.json(data,{headers:{'Cache-Control':'no-store','X-Crawl-Cache':'miss','X-Crawl-Budget-Ms':String(this.total())}});
  }
 

@@ -1,5 +1,6 @@
 """Reconcile public, active MSC RFQs against the medicine archive, independent of titles."""
 from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
@@ -12,15 +13,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'test zone' / 'procurement'))
 from server import ycbg
+from server import ycbg_cloud
+from scripts.cloud_browser import cloud_worker_post
 from scripts.tidb.connect import connect, require_config
-
-CACHE = ROOT / 'data' / 'ycbg-screening' / 'excluded.json'
-
 
 def active_query(number, since):
     body = ycbg.payload(number)
     query = body['query'][0]
     query['keyWord'] = ''
+    query['filters'].append({'fieldName':'bidForm', 'searchType':'in', 'fieldValues':['THUOC']})
     query['filters'].append({'fieldName': 'bidCloseDate', 'searchType': 'range', 'from': since, 'to': None})
     return body
 
@@ -80,6 +81,8 @@ def inventory(search, since):
         if total != count or not isinstance(rows, list) or result.get('number', page) != page:
             raise ValueError('RFQ source pagination changed; retry the inventory')
         for row in rows:
+            if row.get('bidForm') != 'THUOC':
+                raise ValueError('RFQ source did not apply the medicine classification')
             ident = row['id']
             if not ident or ident in found or not str(row.get('notifyNo','')).startswith('RQ'):
                 raise ValueError('RFQ source returned a repeated or invalid notice')
@@ -92,6 +95,30 @@ def inventory(search, since):
             return found
         time.sleep(.3)
     raise RuntimeError('RFQ inventory exceeded the supported page limit')
+
+
+def read_inventory(since):
+    def worker_search(body):
+        result = cloud_worker_post('/ycbg/search', {
+            'page': body['pageNumber'], 'profile': 'medicine-v1', 'since': since, 'fresh': retry,
+        })
+        if result.get('profile') != 'medicine-v1' or result.get('since') != since:
+            raise ValueError('Worker did not confirm the requested RFQ scope')
+        return result['page']
+
+    for retry in (False, True):
+        try:
+            return inventory(worker_search, since)
+        except ValueError as exc:
+            print(f'RFQ inventory validation: {exc}', flush=True)
+        except Exception as exc:
+            print(f'RFQ Worker unavailable: {type(exc).__name__}: {exc}', flush=True)
+            break
+    with guest_search() as search:
+        try:
+            return inventory(search, since)
+        except ValueError:
+            return inventory(search, since)
 
 
 def is_medicine(detail, lots):
@@ -108,26 +135,44 @@ def save_quote(conn, header, detail, lots):
     conn.commit()
 
 
-def reconcile(conn, records, fetch=ycbg.fetch_detail, cache_file=CACHE):
-    # Cache only confidently classified non-medicine forms. Changed headers are rechecked.
-    old = json.loads(cache_file.read_text(encoding='utf-8')) if cache_file.exists() else {}
-    excluded = {}
+def load_details(headers):
+    def direct(ident):
+        try:
+            return ycbg.fetch_detail(ident)
+        except Exception:
+            return None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for batch in ycbg_cloud.batches(list(headers)):
+            details = dict(zip(batch, pool.map(direct, batch)))
+            missing = [ident for ident in batch if details[ident] is None]
+            if missing:
+                try:
+                    remote = ycbg_cloud.fetch_details(missing, fresh=True)
+                    for ident, row in remote.items():
+                        details[ident] = row.get('detail')
+                except Exception as exc:
+                    print(f'RFQ detail service: {type(exc).__name__}', flush=True)
+            yield from details.items()
+
+
+def reconcile(conn, records):
     with conn.cursor() as cur:
         cur.execute('SELECT id,normalized FROM msc_ycbg WHERE detail IS NOT NULL AND lots IS NOT NULL AND error IS NULL')
         known = {ident: json.loads(raw) for ident, raw in cur.fetchall()}
     checked = saved = failures = 0
     unclassified = []
+    pending = {}
     for ident, header in records.items():
-        signature = [str(header.get(k) or '') for k in ('notifyVersion', 'publicDate', 'bidCloseDate', 'status', 'name', 'bidName')]
-        if old.get(ident) == signature:
-            excluded[ident] = signature
-            continue
         prior = known.get(ident)
         if prior and all(str(prior.get(k) or '') == str(v or '') for k,v in
                          [('version',header.get('notifyVersion') or '00'),('close_date',header.get('bidCloseDate')),('published',header.get('publicDate')),('status_code',header.get('status'))]):
             continue
+        pending[ident] = header
+    for ident, detail in load_details(pending):
+        header = pending[ident]
         try:
-            detail = fetch(ident)
+            if not detail:
+                raise ValueError('Missing RFQ detail')
             quote = detail['bidoRequestQuote']
             if quote.get('id') != ident or quote.get('requestQuoteNo') != header['notifyNo']:
                 raise ValueError('Mismatched RFQ detail')
@@ -135,20 +180,12 @@ def reconcile(conn, records, fetch=ycbg.fetch_detail, cache_file=CACHE):
             if is_medicine(detail, lots):
                 save_quote(conn, header, detail, lots)
                 saved += 1
-            elif quote.get('requestQuoteType'):
-                excluded[ident] = signature
             else:
                 unclassified.append(header['notifyNo'])
             checked += 1
         except Exception as exc:
             failures += 1
             print(f"{header['notifyNo']}: {type(exc).__name__}", flush=True)
-            if failures >= 3:
-                break
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    temp = cache_file.with_suffix('.tmp')
-    temp.write_text(json.dumps(excluded), encoding='utf-8')
-    temp.replace(cache_file)
     with conn.cursor() as cur:
         cur.execute("UPDATE data_registry_meta SET total_records=(SELECT COUNT(*) FROM msc_ycbg) WHERE dataset_code='MSC_YCBG'")
     conn.commit()
@@ -159,7 +196,7 @@ def reconcile(conn, records, fetch=ycbg.fetch_detail, cache_file=CACHE):
             out.write(f'### Đối soát yêu cầu báo giá\n\nNguồn có {len(records)} mã duy nhất. Đã đọc {checked} hồ sơ mới hoặc thay đổi, cập nhật {saved} YCBG thuốc, gặp {failures} lỗi tải.\n')
             if unclassified:
                 out.write('\nChưa rõ loại, cần xem hồ sơ đính kèm: ' + ', '.join(unclassified) + '\n')
-    if failures:
+    if failures or unclassified:
         raise RuntimeError('Incomplete medicine RFQ reconciliation')
 
 
@@ -175,14 +212,7 @@ def main():
             floor = min(floor, datetime.fromtimestamp(int(last[0]), ycbg.VN))
         since = floor.strftime('%Y-%m-%dT00:00:00.000Z')
         try:
-            with guest_search() as search:
-                for attempt in range(2):
-                    try:
-                        records = inventory(search, since)
-                        break
-                    except ValueError:
-                        if attempt:
-                            raise
+            records = read_inventory(since)
             print(f'MSC RFQ inventory: {len(records)} unique notices', flush=True)
             if not records:
                 with conn.cursor() as cur:

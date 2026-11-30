@@ -5,6 +5,23 @@ from server import baoan_match
 
 
 class BaoanMatchTest(unittest.TestCase):
+    def test_andomag_matches_each_component_at_its_declared_dose(self):
+        from pathlib import Path
+        fixture = Path(__file__).parent / 'fixtures' / 'ycbg-andomag.json'
+        import json
+        data = json.loads(fixture.read_text(encoding='utf-8'))
+        with patch.object(baoan_match, '_CATALOG', fixture.parents[2] / 'api-lib' / 'baoan_products.json'):
+            baoan_match.catalog.cache_clear()
+            try:
+                for case in data['cases']:
+                    with self.subTest(case=case):
+                        level, hits = baoan_match.classify_lot({**data['lot'], **case['fields']})
+                        self.assertEqual(level, case['level'])
+                        if level == 'exact':
+                            self.assertIn('Andomag B6', [hit['brand'] for hit in hits])
+            finally:
+                baoan_match.catalog.cache_clear()
+
     def test_originator_lot_is_not_a_generic_group_match(self):
         fake = ({"stems": ["paracetamol"], "form": "vien nen", "route": "uong",
                  "strength": baoan_match._strengths("500mg"), "group": "4", "card": {"brand": "Generic"}},)
