@@ -23,9 +23,10 @@ class YcbgPublishTest(unittest.TestCase):
                 local.execute('INSERT INTO quotes VALUES (?,?,?,?,?)',('a',norm,'{"new":true}','2026-10-14T12:00:00+07:00',None))
                 local.execute("INSERT INTO crawl_meta VALUES ('completed_at','2026-10-14T12:00:00+07:00')");local.commit()
             conn=MagicMock();cur=conn.cursor.return_value.__enter__.return_value
-            cur.fetchone.side_effect=[('msc_ycbg',),(1,),(datetime(2026,10,10,1),),None]
+            cur.fetchone.side_effect=[('msc_ycbg',),(1,1337),(datetime(2026,10,10,1),),None]
             cur.fetchall.return_value=[('a','{"id":"a","name":"old"}','{"old":true}','2026-10-10T12:00:00+07:00',None)]
             restore(conn)
+            self.assertEqual(ycbg.meta_info()['sourceTotal'],1337)
             with closing(ycbg.connect()) as local:
                 self.assertEqual(local.execute('SELECT normalized,detail FROM quotes').fetchone(),(norm,'{"new":true}'))
                 self.assertEqual(local.execute("SELECT value FROM crawl_meta WHERE key='completed_at'").fetchone()[0],'2026-10-14T12:00:00+07:00')

@@ -63,7 +63,7 @@ def restore(conn):
             return
         cur.execute('SELECT id,normalized,detail,fetched_at,error FROM msc_ycbg')
         rows=cur.fetchall()
-        cur.execute("SELECT total_records FROM app_metadata WHERE key_name='msc_ycbg_full_scan_complete'")
+        cur.execute("SELECT total_records,(SELECT total_records FROM app_metadata WHERE key_name='msc_ycbg_source_total') FROM app_metadata WHERE key_name='msc_ycbg_full_scan_complete'")
         complete=cur.fetchone()
         cur.execute("SELECT last_synced_at FROM data_registry_meta WHERE dataset_code='MSC_YCBG'")
         synced=cur.fetchone()
@@ -71,6 +71,8 @@ def restore(conn):
         checkpoint=cur.fetchone()
     with closing(ycbg.connect()) as local:
         local.executemany("INSERT INTO quotes(id,normalized,detail,fetched_at,error) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET normalized=excluded.normalized,detail=excluded.detail,fetched_at=excluded.fetched_at,error=excluded.error WHERE coalesce(quotes.fetched_at,'') < coalesce(excluded.fetched_at,'')",rows)
+        if complete and complete[1] is not None:
+            local.execute("INSERT OR REPLACE INTO crawl_meta VALUES ('source_total',?)",(str(complete[1]),))
         if complete and complete[0]:
             local.execute("INSERT OR REPLACE INTO crawl_meta VALUES ('full_scan_complete','1')")
         if checkpoint and checkpoint[0] or synced and synced[0]:
