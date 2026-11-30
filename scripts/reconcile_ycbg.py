@@ -3,6 +3,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
+import os
 import sys
 import time
 from urllib.parse import urlsplit
@@ -32,20 +33,25 @@ def guest_search():
         browser = runtime.chromium.launch(channel='msedge' if sys.platform == 'win32' else None, headless=True)
         page = browser.new_page(locale='vi-VN')
         try:
-            for url in [ycbg.BASE + '/web/guest/contractor-selection?render=search', URL]:
+            entries = [ycbg.BASE + '/web/guest/contractor-selection?render=search',
+                       ycbg.BASE + '/web/guest/contractor-selection?render=index',
+                       ycbg.BASE + '/vi/web/guest/contractor-selection?render=index',
+                       URL.replace('muasamcong.mpi.gov.vn', 'muasamcong.mof.gov.vn'), URL]
+            for url in dict.fromkeys(entries):
                 try:
                     response = page.goto(url, wait_until='domcontentloaded', timeout=40000)
                     if response and response.status in (401, 403, 429):
                         raise PermissionError(f'MSC guest search HTTP {response.status}')
                     if not response or not response.ok or page.title().strip().lower() == 'error':
-                        raise RuntimeError('MSC guest page unavailable')
+                        raise RuntimeError(f'MSC guest page unavailable (HTTP {response.status if response else "unknown"}, title {page.title()[:80]})')
                     page.wait_for_function('Boolean(' + COMPONENT + ')', timeout=30000)
                     break
                 except PermissionError:
                     raise
-                except Exception:
-                    if url == URL:
-                        raise
+                except Exception as exc:
+                    print(f'Guest search unavailable at {url.split("?")[0]}: {type(exc).__name__}: {str(exc)[:160]}', flush=True)
+            else:
+                raise RuntimeError('MSC public search is unavailable; inventory has not been verified')
             def search(body):
                 def matches(response):
                     uri = urlsplit(response.url)
@@ -110,6 +116,7 @@ def reconcile(conn, records, fetch=ycbg.fetch_detail, cache_file=CACHE):
         cur.execute('SELECT id,normalized FROM msc_ycbg WHERE detail IS NOT NULL AND lots IS NOT NULL AND error IS NULL')
         known = {ident: json.loads(raw) for ident, raw in cur.fetchall()}
     checked = saved = failures = 0
+    unclassified = []
     for ident, header in records.items():
         signature = [str(header.get(k) or '') for k in ('notifyVersion', 'publicDate', 'bidCloseDate', 'status', 'name', 'bidName')]
         if old.get(ident) == signature:
@@ -130,6 +137,8 @@ def reconcile(conn, records, fetch=ycbg.fetch_detail, cache_file=CACHE):
                 saved += 1
             elif quote.get('requestQuoteType'):
                 excluded[ident] = signature
+            else:
+                unclassified.append(header['notifyNo'])
             checked += 1
         except Exception as exc:
             failures += 1
@@ -144,24 +153,51 @@ def reconcile(conn, records, fetch=ycbg.fetch_detail, cache_file=CACHE):
         cur.execute("UPDATE data_registry_meta SET total_records=(SELECT COUNT(*) FROM msc_ycbg) WHERE dataset_code='MSC_YCBG'")
     conn.commit()
     print(f'RFQ source: {len(records)} unique; details checked: {checked}; medicine upserts: {saved}; errors: {failures}', flush=True)
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        with open(summary, 'a', encoding='utf-8') as out:
+            out.write(f'### Đối soát yêu cầu báo giá\n\nNguồn có {len(records)} mã duy nhất. Đã đọc {checked} hồ sơ mới hoặc thay đổi, cập nhật {saved} YCBG thuốc, gặp {failures} lỗi tải.\n')
+            if unclassified:
+                out.write('\nChưa rõ loại, cần xem hồ sơ đính kèm: ' + ', '.join(unclassified) + '\n')
     if failures:
         raise RuntimeError('Incomplete medicine RFQ reconciliation')
 
 
 def main():
-    # The official portal sends Vietnam wall time suffixed with Z for this search filter.
-    since = (datetime.now(ycbg.VN) - timedelta(days=1)).strftime('%Y-%m-%dT00:00:00.000Z')
-    with guest_search() as search:
-        for attempt in range(2):
-            try:
-                records = inventory(search, since)
-                break
-            except ValueError:
-                if attempt:
-                    raise
-    print(f'MSC RFQ inventory: {len(records)} unique notices', flush=True)
     with closing(connect(require_config())) as conn:
-        reconcile(conn, records)
+        start = datetime.now(ycbg.VN)
+        with conn.cursor() as cur:
+            cur.execute("SELECT total_records FROM app_metadata WHERE key_name='msc_ycbg_reconciled_at'")
+            last = cur.fetchone()
+        # Revisit yesterday and replay any gap since the last complete inventory.
+        floor = start - timedelta(days=1)
+        if last:
+            floor = min(floor, datetime.fromtimestamp(int(last[0]), ycbg.VN))
+        since = floor.strftime('%Y-%m-%dT00:00:00.000Z')
+        try:
+            with guest_search() as search:
+                for attempt in range(2):
+                    try:
+                        records = inventory(search, since)
+                        break
+                    except ValueError:
+                        if attempt:
+                            raise
+            print(f'MSC RFQ inventory: {len(records)} unique notices', flush=True)
+            if not records:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1 FROM msc_ycbg WHERE JSON_UNQUOTE(JSON_EXTRACT(normalized,'$.close_date')) >= %s LIMIT 1", (since[:10],))
+                    if cur.fetchone():
+                        raise RuntimeError('Empty source inventory conflicts with saved deadlines')
+            reconcile(conn, records)
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO app_metadata(key_name,total_records) VALUES ('msc_ycbg_reconciled_at',%s) ON DUPLICATE KEY UPDATE total_records=VALUES(total_records),updated_at=CURRENT_TIMESTAMP", (int(start.timestamp()),))
+            conn.commit()
+        except Exception:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE data_registry_meta SET status='warning' WHERE dataset_code='MSC_YCBG'")
+            conn.commit()
+            raise
 
 
 if __name__ == '__main__':
