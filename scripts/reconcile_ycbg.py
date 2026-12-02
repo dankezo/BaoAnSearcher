@@ -7,6 +7,7 @@ from pathlib import Path
 import os
 import sys
 import time
+import requests
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,6 +115,21 @@ def read_inventory(since):
         except Exception as exc:
             print(f'RFQ Worker unavailable: {type(exc).__name__}: {exc}', flush=True)
             break
+    # The portal also publishes the same paged search over HTTPS. Check its
+    # complete response using the same rules before starting a guest browser.
+    with requests.Session() as session:
+        def official_search(body):
+            response = session.post(ycbg.SERVICES + 'smart/search', json=body, timeout=(6, 22))
+            response.raise_for_status()
+            payload = response.json()
+            page = payload.get('page') if isinstance(payload, dict) else None
+            if not isinstance(page, dict):
+                raise ValueError('Missing official RFQ search page')
+            return page
+        try:
+            return inventory(official_search, since)
+        except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+            print(f'Official RFQ search unavailable: {type(exc).__name__}', flush=True)
     with guest_search() as search:
         try:
             return inventory(search, since)
