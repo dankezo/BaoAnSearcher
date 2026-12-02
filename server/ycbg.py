@@ -283,19 +283,26 @@ def crawl(full=False, report=None, fetch_page=None, fetch=fetch_detail, use_work
                 continue
             required.append(record)
         remote_cache = {}
+        use_remote_details = remote
         for i,(ident,norm,raw,error,fetched) in enumerate(required):
             item = json.loads(norm)
             try:
-                if remote:
+                detail = None
+                if use_remote_details:
                     if ident not in remote_cache:
-                        remote_cache.update(fetch_details([row[0] for row in required[i:i+DETAIL_BATCH_SIZE]],fresh=force_details))
-                    result = remote_cache.pop(ident)
-                    if result.get('error'):
-                        raise RuntimeError(result['error'])
-                    detail = result['detail']
-                else:
+                        try:
+                            remote_cache.update(fetch_details([row[0] for row in required[i:i+DETAIL_BATCH_SIZE]],fresh=force_details))
+                        except RuntimeError as exc:
+                            if getattr(exc, 'status', None) not in (502, 503, 504):
+                                raise
+                            use_remote_details = False
+                            report('YCBG · đã có danh sách, chuyển sang hồ sơ trực tiếp từ Mua sắm công')
+                    result = remote_cache.pop(ident, {})
+                    detail = result.get('detail')
+                if detail is None:
                     detail = fetch(ident)
-                if not isinstance(detail,dict) or detail.get('bidoRequestQuote',{}).get('id') != ident:
+                quote = detail.get('bidoRequestQuote') if isinstance(detail, dict) else None
+                if not isinstance(quote, dict) or quote.get('id') != ident or quote.get('requestQuoteNo') != item.get('tender_no'):
                     raise ValueError('Nguồn không trả đúng hồ sơ YCBG')
                 packed = json.dumps(detail,ensure_ascii=False)
                 (ARCHIVE / (ident+'.json')).write_text(packed,encoding='utf-8')
