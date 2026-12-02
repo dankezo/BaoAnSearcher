@@ -19,6 +19,17 @@ class YcbgTest(unittest.TestCase):
         self.paths.start()
     def tearDown(self):
         self.paths.stop();self.tmp.cleanup()
+    def test_detail_outage_keeps_verified_search_pages(self):
+        from scripts.cloud_browser import CrawlWorkerError
+        header = quote('a','RQ001')
+        page = {'content':[header], 'totalElements':1, 'totalPages':1}
+        with patch.dict('os.environ', {'CLOUDFLARE_YCBG_WORKER_URL':'https://crawl.baoanpharma.com'}), \
+             patch('server.ycbg_cloud.search_page', return_value=page) as search, \
+             patch('server.ycbg_cloud.fetch_details', side_effect=CrawlWorkerError(502,'unavailable','temporary')) as batch:
+            result = ycbg.crawl(fetch=lambda ident:detail(header), report=lambda msg:None)
+        self.assertEqual((result['details'],result['errors']), (1,0))
+        search.assert_called_once()
+        batch.assert_called_once()
     def test_full_pages_archive_and_pagination(self):
         rows=[quote('a','RQ1'),quote('b','RQ2'),quote('c','RQ3')]
         pages=[]
