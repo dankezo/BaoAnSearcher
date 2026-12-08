@@ -1,9 +1,33 @@
 import unittest
-from unittest.mock import patch
-from scripts.reconcile_ycbg import inventory, is_medicine, read_inventory
+from unittest.mock import MagicMock, patch
+from scripts.reconcile_ycbg import inventory, is_medicine, main, read_inventory
 
 
 class ReconcileTest(unittest.TestCase):
+    def test_registry_timestamp_advances_only_after_complete_reconciliation(self):
+        records = {'1': {'id': '1'}}
+        for failure in (None, RuntimeError('incomplete source')):
+            with self.subTest(failure=failure):
+                conn = MagicMock()
+                cursor = conn.cursor.return_value.__enter__.return_value
+                cursor.fetchone.return_value = (None,)
+                with patch('scripts.reconcile_ycbg.require_config', return_value={}), \
+                     patch('scripts.reconcile_ycbg.connect', return_value=conn), \
+                     patch('scripts.reconcile_ycbg.read_inventory', return_value=records), \
+                     patch('scripts.reconcile_ycbg.reconcile', side_effect=failure):
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, 'incomplete source'):
+                            main()
+                    else:
+                        main()
+                statements = [call.args[0] for call in cursor.execute.call_args_list]
+                self.assertIn('SELECT UNIX_TIMESTAMP(last_reconciled_at) FROM data_registry_meta', statements[0])
+                self.assertTrue(all('app_metadata' not in sql for sql in statements))
+                self.assertEqual(any('last_reconciled_at=UTC_TIMESTAMP()' in sql for sql in statements), failure is None)
+                self.assertEqual(any('last_synced_at=GREATEST' in sql for sql in statements), failure is None)
+                self.assertEqual(any("THEN 'warning' ELSE 'healthy' END" in sql for sql in statements), failure is None)
+                self.assertEqual(any("status='warning'" in sql for sql in statements), failure is not None)
+
     def test_official_search_recovers_when_worker_unavailable(self):
         row = {'id':'1','notifyNo':'RQ1','bidForm':'THUOC','bidCloseDate':'2026-12-05'}
         with patch('scripts.reconcile_ycbg.cloud_worker_post', side_effect=RuntimeError('unavailable')), \
