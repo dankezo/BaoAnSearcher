@@ -16,6 +16,7 @@ SCHEMA_FILES = (
     ROOT / "tidb" / "008_msc_open_date.sql",
     ROOT / "tidb" / "011_shared_query_cache.sql",
     ROOT / "tidb" / "012_msc_ycbg.sql",
+    ROOT / "tidb" / "013_ycbg_registry_reconciliation.sql",
 )
 
 

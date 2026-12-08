@@ -202,9 +202,6 @@ def reconcile(conn, records):
         except Exception as exc:
             failures += 1
             print(f"{header['notifyNo']}: {type(exc).__name__}", flush=True)
-    with conn.cursor() as cur:
-        cur.execute("UPDATE data_registry_meta SET total_records=(SELECT COUNT(*) FROM msc_ycbg) WHERE dataset_code='MSC_YCBG'")
-    conn.commit()
     print(f'RFQ source: {len(records)} unique; details checked: {checked}; medicine upserts: {saved}; errors: {failures}', flush=True)
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
     if summary:
@@ -220,11 +217,11 @@ def main():
     with closing(connect(require_config())) as conn:
         start = datetime.now(ycbg.VN)
         with conn.cursor() as cur:
-            cur.execute("SELECT total_records FROM app_metadata WHERE key_name='msc_ycbg_reconciled_at'")
+            cur.execute("SELECT UNIX_TIMESTAMP(last_reconciled_at) FROM data_registry_meta WHERE dataset_code='MSC_YCBG'")
             last = cur.fetchone()
         # Revisit yesterday and replay any gap since the last complete inventory.
         floor = start - timedelta(days=1)
-        if last:
+        if last and last[0] is not None:
             floor = min(floor, datetime.fromtimestamp(int(last[0]), ycbg.VN))
         since = floor.strftime('%Y-%m-%dT00:00:00.000Z')
         try:
@@ -237,11 +234,21 @@ def main():
                         raise RuntimeError('Empty source inventory conflicts with saved deadlines')
             reconcile(conn, records)
             with conn.cursor() as cur:
-                cur.execute("INSERT INTO app_metadata(key_name,total_records) VALUES ('msc_ycbg_reconciled_at',%s) ON DUPLICATE KEY UPDATE total_records=VALUES(total_records),updated_at=CURRENT_TIMESTAMP", (int(start.timestamp()),))
+                cur.execute(
+                    "UPDATE data_registry_meta SET total_records=(SELECT COUNT(*) FROM msc_ycbg), "
+                    "status=CASE WHEN EXISTS (SELECT 1 FROM msc_ycbg "
+                    "WHERE detail IS NULL OR lots IS NULL OR NULLIF(error, '') IS NOT NULL) "
+                    "THEN 'warning' ELSE 'healthy' END, last_reconciled_at=UTC_TIMESTAMP(), "
+                    "last_synced_at=GREATEST(COALESCE(last_synced_at, UTC_TIMESTAMP()), UTC_TIMESTAMP()) "
+                    "WHERE dataset_code='MSC_YCBG'"
+                )
             conn.commit()
         except Exception:
             with conn.cursor() as cur:
-                cur.execute("UPDATE data_registry_meta SET status='warning' WHERE dataset_code='MSC_YCBG'")
+                cur.execute(
+                    "UPDATE data_registry_meta SET total_records=(SELECT COUNT(*) FROM msc_ycbg), "
+                    "status='warning' WHERE dataset_code='MSC_YCBG'"
+                )
             conn.commit()
             raise
 

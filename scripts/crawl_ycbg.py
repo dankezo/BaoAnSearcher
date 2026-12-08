@@ -1,12 +1,13 @@
 """Crawl MSC YCBG and optionally publish this dataset to the configured TiDB."""
 import argparse
 from contextlib import closing
+from datetime import timezone
 import json
 import gzip
 import os
 import re
-import requests
 import sys
+import requests
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -65,7 +66,10 @@ def restore(conn):
         rows=cur.fetchall()
         cur.execute("SELECT total_records,(SELECT total_records FROM app_metadata WHERE key_name='msc_ycbg_source_total') FROM app_metadata WHERE key_name='msc_ycbg_full_scan_complete'")
         complete=cur.fetchone()
-        cur.execute("SELECT last_synced_at FROM data_registry_meta WHERE dataset_code='MSC_YCBG'")
+        cur.execute(
+            "SELECT last_synced_at FROM data_registry_meta WHERE dataset_code='MSC_YCBG' "
+            "AND (last_reconciled_at IS NULL OR last_synced_at > last_reconciled_at)"
+        )
         synced=cur.fetchone()
         cur.execute("SELECT total_records FROM app_metadata WHERE key_name='msc_ycbg_completed_at'")
         checkpoint=cur.fetchone()
@@ -76,7 +80,6 @@ def restore(conn):
         if complete and complete[0]:
             local.execute("INSERT OR REPLACE INTO crawl_meta VALUES ('full_scan_complete','1')")
         if checkpoint and checkpoint[0] or synced and synced[0]:
-            from datetime import timezone
             stamp=(ycbg.datetime.fromtimestamp(int(checkpoint[0]),ycbg.VN) if checkpoint and checkpoint[0] else synced[0].replace(tzinfo=timezone.utc).astimezone(ycbg.VN)).isoformat()
             previous=local.execute("SELECT value FROM crawl_meta WHERE key='completed_at'").fetchone()
             if not previous or stamp > previous[0]:
@@ -94,18 +97,35 @@ def publish(conn, completed_run=True):
     with closing(ycbg.connect()) as local:
         rows=local.execute('SELECT id,normalized,detail,fetched_at,error FROM quotes').fetchall()
     with conn.cursor() as cur:
-        packed=[(ident,norm,json.dumps(ycbg.extract_lots(json.loads(raw)),ensure_ascii=False) if raw else None,raw,fetched,error) for ident,norm,raw,fetched,error in rows]
-        cur.executemany('INSERT INTO msc_ycbg (id,normalized,lots,detail,fetched_at,error) VALUES (%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE normalized=VALUES(normalized),lots=VALUES(lots),detail=VALUES(detail),fetched_at=VALUES(fetched_at),error=VALUES(error)',packed)
+        # Publish verified details only. A supplemental search failure must not
+        # replace a good production record with a header or an error.
+        packed = [(ident, norm, json.dumps(ycbg.extract_lots(json.loads(raw)), ensure_ascii=False), raw, fetched, None)
+                  for ident, norm, raw, fetched, error in rows if raw and fetched and not error]
+        updates = ','.join(
+            f"{column}=IF(fetched_at IS NULL OR VALUES(fetched_at)>fetched_at, VALUES({column}), {column})"
+            for column in ('normalized', 'lots', 'detail', 'error', 'fetched_at')
+        )
+        cur.executemany(
+            'INSERT INTO msc_ycbg (id,normalized,lots,detail,fetched_at,error) VALUES (%s,%s,%s,%s,%s,%s) '
+            'ON DUPLICATE KEY UPDATE ' + updates, packed
+        )
         cur.execute('SELECT count(*) FROM msc_ycbg')
         count=cur.fetchone()[0]
-        errors=sum(bool(row[4]) for row in rows)
-        complete=ycbg.meta_info()['fullScanComplete']
-        cur.execute("UPDATE data_registry_meta SET total_records=%s,last_synced_at=IF(%s,UTC_TIMESTAMP(),last_synced_at),status=%s WHERE dataset_code='MSC_YCBG'",(count,bool(completed_run and complete),'warning' if errors or not complete or not completed_run else 'healthy'))
-        if completed_run:
+        meta = ycbg.meta_info()
+        complete = meta['fullScanComplete']
+        verified = bool(completed_run and complete and packed and len(packed) == meta['count'] and meta['updated'])
+        # The official medicine reconciliation owns the registry status.
+        cur.execute("UPDATE data_registry_meta SET total_records=%s WHERE dataset_code='MSC_YCBG'", (count,))
+        if verified:
+            stamp = ycbg.datetime.fromisoformat(meta['updated'])
+            synced_at = stamp.astimezone(timezone.utc).replace(tzinfo=None)
+            cur.execute(
+                "UPDATE data_registry_meta SET last_synced_at=COALESCE(GREATEST(last_synced_at,%s),%s) "
+                "WHERE dataset_code='MSC_YCBG'", (synced_at, synced_at)
+            )
             cur.execute("INSERT INTO app_metadata(key_name,total_records) VALUES ('msc_ycbg_full_scan_complete',%s) ON DUPLICATE KEY UPDATE total_records=VALUES(total_records),updated_at=CURRENT_TIMESTAMP",(int(complete),))
-            cur.execute("INSERT INTO app_metadata(key_name,total_records) VALUES ('msc_ycbg_source_total',%s) ON DUPLICATE KEY UPDATE total_records=VALUES(total_records),updated_at=CURRENT_TIMESTAMP",(ycbg.meta_info()['sourceTotal'],))
-            stamp=ycbg.meta_info()['updated']
-            cur.execute("INSERT INTO app_metadata(key_name,total_records) VALUES ('msc_ycbg_completed_at',%s) ON DUPLICATE KEY UPDATE total_records=VALUES(total_records),updated_at=CURRENT_TIMESTAMP",(int(ycbg.datetime.fromisoformat(stamp).timestamp()) if stamp else 0,))
+            cur.execute("INSERT INTO app_metadata(key_name,total_records) VALUES ('msc_ycbg_source_total',%s) ON DUPLICATE KEY UPDATE total_records=VALUES(total_records),updated_at=CURRENT_TIMESTAMP",(meta['sourceTotal'],))
+            cur.execute("INSERT INTO app_metadata(key_name,total_records) VALUES ('msc_ycbg_completed_at',%s) ON DUPLICATE KEY UPDATE total_records=VALUES(total_records),updated_at=CURRENT_TIMESTAMP",(int(stamp.timestamp()),))
     conn.commit()
     return count
 
