@@ -8,6 +8,17 @@ from scripts import vss_daily
 
 
 class MorningDailyTest(unittest.TestCase):
+    def test_verified_run_refreshes_lookup_stamp_even_when_total_is_unchanged(self):
+        for key, table in [('dav_total','dav_drugs'), ('msc_prices_total','msc_prices'), ('msc_total','msc_tenders')]:
+            conn = MagicMock()
+            cursor = conn.cursor.return_value.__enter__.return_value
+            cursor.fetchone.return_value = (42,)
+            cloud_daily._write_meta(conn, key, table)
+            writes = [c.args for c in cursor.execute.call_args_list if c.args[0].startswith('INSERT INTO app_metadata')]
+            self.assertEqual(writes[0][1], (key,42))
+            self.assertIn('updated_at=CURRENT_TIMESTAMP', writes[0][0].split('ON DUPLICATE KEY UPDATE')[1])
+            conn.commit.assert_called_once()
+
     def test_windows_backup_selects_only_unverified_sources(self):
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value.fetchall.return_value = [
