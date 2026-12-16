@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT))
 from server import dav
 from server.common import VN
 from scripts.tidb.connect import connect, require_config
-from scripts.tidb.sync_to_tidb import sync_dav, load_state
+from scripts.tidb.sync_to_tidb import sync_dav, load_state, _write_meta
 
 
 def run(*, publish=False, daily=False, publish_only=False):
@@ -41,13 +41,24 @@ def run(*, publish=False, daily=False, publish_only=False):
             # A full DAV scan can outlive TiDB's idle TCP session. Open the
             # writer only after the source scan, rather than retaining it idle.
             conn = connect(require_config())
+            # A second runner may have finished while this one was scanning.
+            if daily:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT last_synced_at,status FROM data_registry_meta WHERE dataset_code='DAV'")
+                    current = cur.fetchone()
+                if current and current[0] and current[1] == 'healthy' and current[0].replace(tzinfo=timezone.utc).astimezone(VN).date() == datetime.now(VN).date():
+                    print('DAV verified by another runner during scan.', flush=True)
+                    return {'skipped': True}
             publishing = True
-            sync_dav(conn, load_state(), True)
+            sent = sync_dav(conn, load_state(), True, publish_meta=False)
+            if sent < int(info['sourceTotal']):
+                raise RuntimeError('DAV write incomplete; retaining previous success marker.')
             with conn.cursor() as cur:
                 cur.execute('SELECT COUNT(*) FROM dav_drugs')
                 published = int(cur.fetchone()[0])
             if published < int(info['sourceTotal']):
                 raise RuntimeError('Published DAV count is below the completed source catalog.')
+            _write_meta(conn, 'dav_total', 'dav_drugs')
         else:
             published = None
         result = {'complete': True, 'source_total': info['sourceTotal'], 'scanned': info['skip'],
@@ -61,7 +72,8 @@ def run(*, publish=False, daily=False, publish_only=False):
             conn.ping(reconnect=True)
             conn.rollback()
             with conn.cursor() as cur:
-                cur.execute("UPDATE data_registry_meta SET last_synced_at=%s,status='warning' WHERE dataset_code='DAV'", (previous[0] if previous else None,))
+                cur.execute("UPDATE data_registry_meta SET status='warning' WHERE dataset_code='DAV' "
+                            "AND last_synced_at <=> %s", (previous[0] if previous else None,))
             conn.commit()
         raise
     finally:

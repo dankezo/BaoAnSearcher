@@ -38,9 +38,14 @@ def crawl_prices(conn, start, end):
     # Existing time partitions handle the source's 10,000-result window.
     with tempfile.TemporaryDirectory() as folder:
         db = Path(folder) / 'prices.sqlite3'
-        dl = Downloader(db=db, report=lambda _: None)
-        for category in ('0', '1'):
-            dl.partition(start, end, category, refresh=True)
+        dl = Downloader(db=db, report=lambda message: print(message, flush=True))
+        day = start
+        while day <= end:
+            tomorrow = day + timedelta(days=1)
+            for category in ('0', '1'):
+                dl.partition(day, min(end, tomorrow - timedelta(milliseconds=1)), category, refresh=True)
+            day = tomorrow
+        conn.ping(reconnect=True)
         with sqlite_connect(db) as local:
             unfinished = local.execute("SELECT count(*) FROM slices WHERE status NOT IN ('complete','split')").fetchone()[0]
             if unfinished or dl.stop.is_set():
@@ -49,9 +54,27 @@ def crawl_prices(conn, start, end):
             sent = 0
             while batch := cursor.fetchmany(500):
                 rows = [build_msc_price_row(json.loads(raw), sid, search, stamp) for sid, raw, search, stamp in batch]
-                sent += _flush(conn, 'msc_prices', MSC_PRICE_COLUMNS, [row for row in rows if row])
-    _write_meta(conn, 'msc_prices_total', 'msc_prices')
+                if any(row is None for row in rows):
+                    raise RuntimeError('MSC price rows could not be mapped; no success marker.')
+                expected = len({row['source_id'] for row in rows})
+                written = _flush(conn, 'msc_prices', MSC_PRICE_COLUMNS, rows)
+                if written != expected:
+                    raise RuntimeError(f'MSC price write incomplete ({written}/{expected}); no success marker.')
+                keys = list({row['source_id'] for row in rows})
+                with conn.cursor() as cur:
+                    slots = ','.join(['%s'] * len(keys))
+                    cur.execute(f'SELECT COUNT(*) FROM msc_prices WHERE source_id IN ({slots})', keys)
+                    if cur.fetchone()[0] != expected:
+                        raise RuntimeError('MSC price readback incomplete; no success marker.')
+                sent += written
+    if not sent:
+        with conn.cursor() as cur:
+            cur.execute('SELECT 1 FROM msc_prices WHERE published BETWEEN %s AND %s LIMIT 1',
+                        (start.date(), end.date()))
+            if cur.fetchone():
+                raise RuntimeError('Empty MSC price response conflicts with stored rows in this window.')
     refresh_msc_price_metric_rollup(conn)
+    _write_meta(conn, 'msc_prices_total', 'msc_prices')
     return sent
 
 
@@ -104,13 +127,17 @@ def crawl_tenders(conn, start, end):
         try:
             return crawl_tender_pages(conn, start, None)
         except CrawlWorkerError as error:
-            if not worker or error.status not in (502, 503, 504) or error.code not in TENDER_FALLBACK_ERRORS:
+            exhausted = error.status == 429 and error.code in (
+                'daily_msc_browser_budget_reached', 'browser_daily_limit_reached')
+            if not worker or not (exhausted or (error.status in (502, 503, 504) and error.code in TENDER_FALLBACK_ERRORS)):
                 raise
             print(f'MSC_BID: Worker unavailable ({error.code or error.status}); replaying the window in the official guest browser.',
                   flush=True)
         try:
             return crawl_tenders_as_guest(conn, start)
         except MscGuestUnavailable:
+            if exhausted:
+                raise
             print(f'MSC_BID: Guest search unavailable; retrying the Worker after {TENDER_RECOVERY_DELAY_SECONDS} seconds.',
                   flush=True)
             time.sleep(TENDER_RECOVERY_DELAY_SECONDS)
@@ -122,7 +149,7 @@ def crawl_tenders_as_guest(conn, start):
     from playwright.sync_api import Error as BrowserError, sync_playwright
 
     with sync_playwright() as runtime:
-        browser = runtime.chromium.launch(headless=True)
+        browser = runtime.chromium.launch(channel='msedge' if sys.platform == 'win32' else None, headless=True)
         try:
             page = browser.new_page(locale='vi-VN')
             response = page.goto(GUEST_TENDER_URL, wait_until='domcontentloaded', timeout=40000)
@@ -181,8 +208,10 @@ def crawl_tender_pages(conn, start, browser_page):
         if any(item.get('isMedicine') not in (1, '1', True) for item in rows):
             raise ValueError('MSC returned rows outside the medicine filter.')
         ids = {str(item.get('id') or item.get('notifyId') or '') for item in rows}
-        if rows and ('' in ids or ids <= seen):
+        if rows and ('' in ids or ids & seen or len(ids) != len(rows)):
             raise ValueError('MSC returned missing IDs or a repeated page.')
+        if not rows:
+            raise ValueError('Empty medicine tender archive; cannot confirm coverage.')
         seen.update(ids)
         mapped = []
         for item in rows:
@@ -192,7 +221,10 @@ def crawl_tender_pages(conn, start, browser_page):
                 if row: mapped.append(row)
                 if _open(normalized, datetime.now(VN).replace(tzinfo=None)):
                     candidates.append((str(item.get('id') or item.get('notifyId')), normalized))
-        sent += _flush(conn, 'msc_tenders', MSC_TENDER_COLUMNS, mapped)
+        written = _flush(conn, 'msc_tenders', MSC_TENDER_COLUMNS, mapped)
+        if written != len(rows):
+            raise RuntimeError(f'MSC tender write incomplete ({written}/{len(rows)})')
+        sent += written
         print(f'MSC search page {page_no + 1}: {len(rows)} medicine tenders', flush=True)
         if page_no + 1 >= total_pages:
             break
@@ -241,13 +273,29 @@ def crawl_scopes(conn, candidates, browser_page):
         raise RuntimeError('Some public webforms require login, are unavailable or remain queued.')
 
 
+def pending_sources(conn, today):
+    """Only dispatch sources without a verified run in the current VN day."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT dataset_code,status,CASE WHEN dataset_code='MSC_YCBG' "
+                    "THEN last_reconciled_at ELSE last_synced_at END FROM data_registry_meta")
+        ready = {code for code, status, stamp in cur.fetchall()
+                 if status == 'healthy' and stamp and stamp.replace(tzinfo=timezone.utc).astimezone(VN).date() == today}
+    sources = {'MSC_BID':'tenders', 'MSC_PRICE':'prices', 'MSC_YCBG':'ycbg', 'DAV':'dav'}
+    return [name for code, name in sources.items() if code not in ready]
+
+
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--pending', action='store_true', help='Read daily coverage without writing.')
     parser.add_argument('--only', default='prices,tenders,vss')
     parser.add_argument('--days', type=int, default=3)
     parser.add_argument('--yes-remote', action='store_true')
     parser.add_argument('--daily', action='store_true', help='Skip sources already verified today in VN time.')
     args = parser.parse_args()
+    if args.pending:
+        with connect(require_config()) as conn:
+            print(','.join(pending_sources(conn, datetime.now(VN).date())) or 'none')
+        return 0
     actions = {'prices': ('MSC_PRICE', crawl_prices), 'tenders': ('MSC_BID', crawl_tenders), 'vss': ('VSS', crawl_vss)}
     selected = args.only.split(',')
     if any(name not in actions for name in selected) or not 1 <= args.days <= 30:
@@ -271,14 +319,17 @@ def main():
                 continue
             days = args.days
             if result and result[0]:
-                days = max(days, min(30, (today.date() - result[0].date()).days + 2))
+                last_day = result[0].replace(tzinfo=timezone.utc).astimezone(VN).date()
+                days = max(days, min(30, (today.date() - last_day).days + 2))
             try:
                 sent = action(conn, today - timedelta(days=days - 1), end)
                 print(f'{code}: upserted {sent} rows', flush=True)
             except Exception as exc:
+                conn.ping(reconnect=True)
                 conn.rollback()
                 with conn.cursor() as cur:
-                    cur.execute("UPDATE data_registry_meta SET status='warning' WHERE dataset_code=%s", (code,))
+                    cur.execute("UPDATE data_registry_meta SET status='warning' WHERE dataset_code=%s "
+                                "AND last_synced_at <=> %s", (code, result[0] if result else None))
                 conn.commit()
                 # Do not echo connection strings, request tokens or response bodies.
                 reason = str(exc)[:240] if isinstance(exc, (ValueError, RuntimeError, TypeError)) else str(getattr(exc, 'code', '') or getattr(exc, 'errno', '') or '')

@@ -19,6 +19,26 @@ class YcbgTest(unittest.TestCase):
         self.paths.start()
     def tearDown(self):
         self.paths.stop();self.tmp.cleanup()
+    def test_browser_budget_falls_back_to_public_details_and_starts_with_latest(self):
+        from scripts.cloud_browser import CrawlWorkerError
+        old = quote('old','RQ001','2026-10-13')
+        new = quote('new','RQ002','2026-10-14')
+        headers = {'old':old, 'new':new}
+        page = {'content':[old,new], 'totalElements':2, 'totalPages':1}
+        budget = CrawlWorkerError(429,'daily_msc_browser_budget_reached','budget exhausted')
+        visited = []
+
+        def public_detail(ident):
+            visited.append(ident)
+            return detail(headers[ident])
+
+        with patch.dict('os.environ', {'CLOUDFLARE_YCBG_WORKER_URL':'https://crawl.baoanpharma.com'}), \
+             patch('server.ycbg_cloud.search_page', return_value=page), \
+             patch('server.ycbg_cloud.fetch_details', side_effect=budget) as batch:
+            result = ycbg.crawl(fetch=public_detail, report=lambda msg:None)
+        self.assertEqual(visited, ['new','old'])
+        self.assertEqual((result['details'],result['errors']), (2,0))
+        batch.assert_called_once()
     def test_detail_outage_keeps_verified_search_pages(self):
         from scripts.cloud_browser import CrawlWorkerError
         header = quote('a','RQ001')

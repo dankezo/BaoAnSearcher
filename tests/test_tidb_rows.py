@@ -14,6 +14,7 @@ class TidbRowsTest(unittest.TestCase):
         db.create_function('IF', 3, lambda condition, yes, no: yes if condition else no)
         db.execute('CREATE TABLE msc_prices(source_id TEXT PRIMARY KEY,source_url TEXT,unit_price INTEGER,updated_at TEXT)')
         sql = upsert_sql('msc_prices', ('source_id','source_url','unit_price'), 1)
+        self.assertIn("VALUES ('p', 'url', 100)", sql % ("'p'", "'url'", '100'))
         sql = sql.replace('%s','?').replace('ON DUPLICATE KEY UPDATE','ON CONFLICT(source_id) DO UPDATE SET')
         sql = re.sub(r'VALUES\((\w+)\)', r'excluded.\1', sql)
         generic = 'https://muasamcong.mof.gov.vn/web/guest/winning-bid-data'

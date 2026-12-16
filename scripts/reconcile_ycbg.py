@@ -1,4 +1,5 @@
 """Reconcile public, active MSC RFQs against the medicine archive, independent of titles."""
+import argparse
 from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -79,7 +80,9 @@ def inventory(search, since):
         count, pages, rows = result['totalElements'], result['totalPages'], result['content']
         if total is None:
             total = count
-        if total != count or not isinstance(rows, list) or result.get('number', page) != page:
+        if (total != count or not isinstance(rows, list) or
+                int(result.get('currentPage', result.get('number', page))) != page or
+                not isinstance(pages, int) or pages < 0 or (not rows and count > 0)):
             raise ValueError('RFQ source pagination changed; retry the inventory')
         for row in rows:
             if row.get('bidForm') != 'THUOC':
@@ -171,17 +174,29 @@ def load_details(headers):
             yield from details.items()
 
 
+def matches_header(row, header):
+    fields = [('tender_no', header['notifyNo']), ('version', header.get('notifyVersion') or '00'),
+              ('close_date', header.get('bidCloseDate')), ('published', header.get('publicDate')),
+              ('status_code', header.get('status'))]
+    return all(str(row.get(key) or '') == str(value or '') for key, value in fields)
+
+
 def reconcile(conn, records):
     with conn.cursor() as cur:
         cur.execute('SELECT id,normalized FROM msc_ycbg WHERE detail IS NOT NULL AND lots IS NOT NULL AND error IS NULL')
         known = {ident: json.loads(raw) for ident, raw in cur.fetchall()}
+        # Older keyword runs could publish a header before its detail arrived.
+        # Complete these existing entries even if their deadline has passed.
+        cur.execute("SELECT id,normalized FROM msc_ycbg WHERE detail IS NULL OR lots IS NULL OR NULLIF(error,'') IS NOT NULL")
+        gaps = {ident: json.loads(raw) for ident, raw in cur.fetchall()}
     checked = saved = failures = 0
     unclassified = []
-    pending = {}
+    pending = {ident: {'id':ident, 'notifyNo':row['tender_no'], 'publicDate':row.get('published'),
+                       'bidCloseDate':row.get('close_date'), 'notifyVersion':row.get('version')}
+               for ident,row in gaps.items()}
     for ident, header in records.items():
         prior = known.get(ident)
-        if prior and all(str(prior.get(k) or '') == str(v or '') for k,v in
-                         [('version',header.get('notifyVersion') or '00'),('close_date',header.get('bidCloseDate')),('published',header.get('publicDate')),('status_code',header.get('status'))]):
+        if prior and matches_header(prior, header):
             continue
         pending[ident] = header
     for ident, detail in load_details(pending):
@@ -193,7 +208,10 @@ def reconcile(conn, records):
             if quote.get('id') != ident or quote.get('requestQuoteNo') != header['notifyNo']:
                 raise ValueError('Mismatched RFQ detail')
             lots = ycbg.extract_lots(detail)
-            if is_medicine(detail, lots):
+            if (header.get('notifyVersion') and quote.get('requestQuoteVersion') and
+                    str(header['notifyVersion']) != str(quote['requestQuoteVersion'])):
+                raise ValueError('RFQ version changed during reconciliation')
+            if is_medicine(detail, lots) or (ident in gaps and ident not in records):
                 save_quote(conn, header, detail, lots)
                 saved += 1
             else:
@@ -202,33 +220,43 @@ def reconcile(conn, records):
         except Exception as exc:
             failures += 1
             print(f"{header['notifyNo']}: {type(exc).__name__}", flush=True)
-    with conn.cursor() as cur:
-        cur.execute("UPDATE data_registry_meta SET total_records=(SELECT COUNT(*) FROM msc_ycbg) WHERE dataset_code='MSC_YCBG'")
-    conn.commit()
-    print(f'RFQ source: {len(records)} unique; details checked: {checked}; medicine upserts: {saved}; errors: {failures}', flush=True)
+    print(f'RFQ source: {len(records)} unique; details checked: {checked}; upserts: {saved}; errors: {failures}', flush=True)
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
     if summary:
         with open(summary, 'a', encoding='utf-8') as out:
             out.write(f'### Đối soát yêu cầu báo giá\n\nNguồn có {len(records)} mã duy nhất. Đã đọc {checked} hồ sơ mới hoặc thay đổi, cập nhật {saved} YCBG thuốc, gặp {failures} lỗi tải.\n')
             if unclassified:
                 out.write('\nChưa rõ loại, cần xem hồ sơ đính kèm: ' + ', '.join(unclassified) + '\n')
-    if failures or unclassified:
+    if failures or unclassified or checked != len(pending):
         raise RuntimeError('Incomplete medicine RFQ reconciliation')
+    with conn.cursor() as cur:
+        cur.execute("SELECT id,normalized FROM msc_ycbg WHERE detail IS NOT NULL AND lots IS NOT NULL AND error IS NULL")
+        verified = {ident: json.loads(raw) for ident, raw in cur.fetchall() if ident in records}
+    if any(ident not in verified or not matches_header(verified[ident], header)
+           for ident, header in records.items()):
+        raise RuntimeError('RFQ readback differs from official inventory.')
+    print(f'RFQ verified: {len(verified)}/{len(records)}', flush=True)
 
 
-def main():
+def main(daily=False):
     with closing(connect(require_config())) as conn:
         start = datetime.now(ycbg.VN)
         with conn.cursor() as cur:
-            cur.execute("SELECT total_records FROM app_metadata WHERE key_name='msc_ycbg_reconciled_at'")
+            cur.execute("SELECT UNIX_TIMESTAMP(last_reconciled_at),status FROM data_registry_meta WHERE dataset_code='MSC_YCBG'")
             last = cur.fetchone()
         # Revisit yesterday and replay any gap since the last complete inventory.
         floor = start - timedelta(days=1)
-        if last:
-            floor = min(floor, datetime.fromtimestamp(int(last[0]), ycbg.VN))
+        if last and last[0] is not None:
+            previous = datetime.fromtimestamp(int(last[0]), ycbg.VN)
+            if daily and previous.date() == start.date() and last[1] == 'healthy':
+                print('MSC_YCBG already reconciled today.', flush=True)
+                return
+            floor = min(floor, previous)
         since = floor.strftime('%Y-%m-%dT00:00:00.000Z')
         try:
             records = read_inventory(since)
+            conn.ping(reconnect=True)
+            conn.rollback()
             print(f'MSC RFQ inventory: {len(records)} unique notices', flush=True)
             if not records:
                 with conn.cursor() as cur:
@@ -237,14 +265,32 @@ def main():
                         raise RuntimeError('Empty source inventory conflicts with saved deadlines')
             reconcile(conn, records)
             with conn.cursor() as cur:
-                cur.execute("INSERT INTO app_metadata(key_name,total_records) VALUES ('msc_ycbg_reconciled_at',%s) ON DUPLICATE KEY UPDATE total_records=VALUES(total_records),updated_at=CURRENT_TIMESTAMP", (int(start.timestamp()),))
+                cur.execute("SELECT COUNT(*) FROM msc_ycbg WHERE detail IS NULL OR lots IS NULL OR NULLIF(error,'') IS NOT NULL")
+                if cur.fetchone()[0]:
+                    raise RuntimeError('RFQ details remain incomplete after reconciliation')
+                cur.execute(
+                    "UPDATE data_registry_meta SET total_records=(SELECT COUNT(*) FROM msc_ycbg), "
+                    "status=CASE WHEN EXISTS (SELECT 1 FROM msc_ycbg "
+                    "WHERE detail IS NULL OR lots IS NULL OR NULLIF(error, '') IS NOT NULL) "
+                    "THEN 'warning' ELSE 'healthy' END, last_reconciled_at=UTC_TIMESTAMP(), "
+                    "last_synced_at=GREATEST(COALESCE(last_synced_at, UTC_TIMESTAMP()), UTC_TIMESTAMP()) "
+                    "WHERE dataset_code='MSC_YCBG'"
+                )
             conn.commit()
         except Exception:
+            conn.ping(reconnect=True)
+            conn.rollback()
             with conn.cursor() as cur:
-                cur.execute("UPDATE data_registry_meta SET status='warning' WHERE dataset_code='MSC_YCBG'")
+                cur.execute(
+                    "UPDATE data_registry_meta SET total_records=(SELECT COUNT(*) FROM msc_ycbg), "
+                    "status='warning' WHERE dataset_code='MSC_YCBG' AND UNIX_TIMESTAMP(last_reconciled_at) <=> %s",
+                    (last[0] if last else None,)
+                )
             conn.commit()
             raise
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--daily', action='store_true')
+    main(daily=parser.parse_args().daily)

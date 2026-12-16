@@ -171,7 +171,9 @@ def search(filters=None, page=0, size=100):
 
 def fetch_detail(ident):
     context = ssl.create_default_context()
-    context.set_ciphers('DEFAULT:@SECLEVEL=1')
+    # MSC's legacy finite-field DH handshake can fail with strict OpenSSL.
+    # Negotiate the modern suites while keeping certificate checks enabled.
+    context.set_ciphers('DEFAULT:!DHE')
     req = urllib.request.Request(SERVICES + 'get-request-quote',data=json.dumps({'id':ident}).encode(),headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0'},method='POST')
     with urllib.request.urlopen(req,timeout=35,context=context) as res:
         data = json.load(res)
@@ -268,7 +270,10 @@ def crawl(full=False, report=None, fetch_page=None, fetch=fetch_detail, use_work
         if full and len(seen) != source_total:
             raise RuntimeError('Tổng YCBG thay đổi trong lúc quét; dữ liệu đã lưu, chưa đánh dấu đủ lịch sử')
         ARCHIVE.mkdir(parents=True,exist_ok=True)
-        pending = con.execute('SELECT id,normalized,detail,error,fetched_at FROM quotes').fetchall()
+        pending = con.execute(
+            "SELECT id,normalized,detail,error,fetched_at FROM quotes "
+            "ORDER BY detail IS NULL DESC, json_extract(normalized, '$.published') DESC, id"
+        ).fetchall()
         failed = 0
         consecutive_failures = 0
         stamp = now_iso()
@@ -293,7 +298,11 @@ def crawl(full=False, report=None, fetch_page=None, fetch=fetch_detail, use_work
                         try:
                             remote_cache.update(fetch_details([row[0] for row in required[i:i+DETAIL_BATCH_SIZE]],fresh=force_details))
                         except RuntimeError as exc:
-                            if getattr(exc, 'status', None) not in (502, 503, 504):
+                            status = getattr(exc, 'status', None)
+                            worker_budget_exhausted = status == 429 and getattr(exc, 'code', None) in (
+                                'daily_msc_browser_budget_reached', 'browser_daily_limit_reached',
+                            )
+                            if status not in (502, 503, 504) and not worker_budget_exhausted:
                                 raise
                             use_remote_details = False
                             report('YCBG · đã có danh sách, chuyển sang hồ sơ trực tiếp từ Mua sắm công')

@@ -1,5 +1,6 @@
 """Public pricing API downloader with resumable time partitions and honest coverage."""
 import hashlib
+import http.client
 import http.cookiejar
 import json
 import ssl
@@ -60,7 +61,7 @@ class Api:
                 if exc.code==429:
                     try:wait=min(300,max(wait,int(exc.headers.get('Retry-After',wait))))
                     except ValueError:pass
-            except (urllib.error.URLError,TimeoutError,OSError,json.JSONDecodeError) as exc:
+            except (urllib.error.URLError,TimeoutError,OSError,http.client.IncompleteRead,json.JSONDecodeError) as exc:
                 if attempt==4: raise RuntimeError('Kết nối bị gián đoạn. Tiến độ đã lưu; có thể tải tiếp.') from exc
                 wait=min(60,2**(attempt+1))
             self.report(f'Nguồn đang bận, thử lại sau {wait} giây…')
@@ -92,7 +93,7 @@ class Api:
                 if exc.code==429:
                     try: wait=min(300,max(wait,int(exc.headers.get('Retry-After',wait))))
                     except ValueError: pass
-            except (urllib.error.URLError,TimeoutError,OSError,json.JSONDecodeError) as exc:
+            except (urllib.error.URLError,TimeoutError,OSError,http.client.IncompleteRead,json.JSONDecodeError) as exc:
                 if attempt==4: raise RuntimeError('Kết nối Export bị gián đoạn. Tiến độ đã lưu; có thể chạy lại.') from exc
                 wait=min(90,2**(attempt+1))
             self.report(f'Nguồn đang bận, thử lại sau {wait} giây…')

@@ -18,6 +18,38 @@ from sync import Api
 
 
 class CloudCrawlTest(unittest.TestCase):
+    def test_tender_partial_write_rejected_before_metadata(self):
+        result = {'page': {'content':[{'id':'a','isMedicine':1}], 'totalPages':1}}
+        with patch.object(cloud_daily,'cloud_search_page',return_value=result), \
+             patch.object(cloud_daily,'_flush',return_value=0), \
+             patch.object(cloud_daily,'_write_meta') as marker:
+            with self.assertRaisesRegex(RuntimeError, 'write incomplete'):
+                cloud_daily.crawl_tender_pages(None, datetime(2026,12,15), None)
+            marker.assert_not_called()
+
+    def test_price_daily_partitions_and_readback(self):
+        with patch.object(cloud_daily, 'Downloader') as downloader, \
+             patch.object(cloud_daily, 'sqlite_connect') as source, \
+             patch.object(cloud_daily, 'build_msc_price_row', return_value={'source_id': 'one'}), \
+             patch.object(cloud_daily, '_flush', return_value=1), \
+             patch.object(cloud_daily, '_write_meta') as marker:
+            downloader.return_value.stop.is_set.return_value = False
+            db = MagicMock()
+            db.cursor.return_value.__enter__.return_value.fetchone.return_value = (0,)
+            coverage, records = MagicMock(), MagicMock()
+            source.return_value.__enter__.return_value.execute.side_effect = [coverage, records]
+            coverage.fetchone.return_value = (0,)
+            records.fetchmany.side_effect = [[('one', '{}', '', '')], []]
+            with self.assertRaisesRegex(RuntimeError, 'readback incomplete'):
+                cloud_daily.crawl_prices(db, datetime(2026,12,14), datetime(2026,12,16,23,59,59,999000))
+            slices = downloader.return_value.partition.call_args_list
+            self.assertEqual(len(slices),6)
+            for i, entry in enumerate(slices):
+                start,end,category = entry.args
+                self.assertEqual((start.day,end.day,category),(14+i//2,14+i//2,str(i%2)))
+                self.assertEqual((start.hour,end.hour,end.microsecond),(0,23,999000))
+            marker.assert_not_called()
+
     def test_prices_post_directly_to_mof_without_losing_body_on_legacy_redirect(self):
         api = Api()
         page = {'content': [], 'totalElements': 0}
@@ -61,7 +93,7 @@ class CloudCrawlTest(unittest.TestCase):
 
     def test_repeated_tender_page_is_not_marked_complete(self):
         result = {'page': {'content': [{'id': 'one', 'isMedicine': 1, 'publicDate': '2026-10-06'}], 'totalPages': 3}}
-        with patch.object(cloud_daily, 'cloud_search_page', return_value=result), patch.object(cloud_daily, '_flush', return_value=0), patch.object(cloud_daily, '_write_meta') as metadata, patch.object(cloud_daily.time, 'sleep'):
+        with patch.object(cloud_daily, 'cloud_search_page', return_value=result), patch.object(cloud_daily, '_flush', return_value=1), patch.object(cloud_daily, '_write_meta') as metadata, patch.object(cloud_daily.time, 'sleep'):
             with self.assertRaisesRegex(ValueError, 'repeated page'):
                 cloud_daily.crawl_tender_pages(None, datetime(2026, 10, 1), None)
             metadata.assert_not_called()
@@ -102,8 +134,24 @@ class CloudCrawlTest(unittest.TestCase):
         with patch.object(cloud_daily, 'Downloader') as downloader, patch.object(cloud_daily, '_flush') as upload, patch.object(cloud_daily, '_write_meta') as metadata:
             downloader.return_value.partition.side_effect = ValueError('partial public pages')
             with self.assertRaises(ValueError):
-                cloud_daily.crawl_prices(None, datetime(2026, 10, 5), datetime(2026, 10, 6))
+                cloud_daily.crawl_prices(MagicMock(), datetime(2026, 10, 5), datetime(2026, 10, 6))
             upload.assert_not_called()
+            metadata.assert_not_called()
+
+    def test_price_write_skips_do_not_advance_success_marker(self):
+        with patch.object(cloud_daily, 'Downloader') as downloader, \
+             patch.object(cloud_daily, 'sqlite_connect') as source, \
+             patch.object(cloud_daily, 'build_msc_price_row', return_value={'source_id': 'one'}), \
+             patch.object(cloud_daily, '_flush', return_value=0), \
+             patch.object(cloud_daily, '_write_meta') as metadata:
+            downloader.return_value.stop.is_set.return_value = False
+            local = source.return_value.__enter__.return_value
+            coverage, records = MagicMock(), MagicMock()
+            local.execute.side_effect = [coverage, records]
+            coverage.fetchone.return_value = (0,)
+            records.fetchmany.return_value = [('one', '{}', '', '')]
+            with self.assertRaisesRegex(RuntimeError, 'write incomplete'):
+                cloud_daily.crawl_prices(MagicMock(), datetime(2026, 10, 5), datetime(2026, 10, 6))
             metadata.assert_not_called()
 
     def test_cloud_control_only_allows_fixed_actions(self):
