@@ -203,9 +203,14 @@ def _write_meta(conn, key_name: str, table: str) -> None:
         count_expr = "COUNT(DISTINCT COALESCE(NULLIF(tender_no, ''), source_id))" if table == "msc_tenders" else "COUNT(*)"
         cur.execute(f"SELECT {count_expr} FROM {table}")
         total = int(cur.fetchone()[0])
+        # The lookup tabs read app_metadata.updated_at. TiDB's automatic
+        # timestamp stays unchanged when an upsert repeats the same total.
+        stamp = ", updated_at=CURRENT_TIMESTAMP" if key_name in {
+            "dav_total", "msc_prices_total", "msc_total"
+        } else ""
         cur.execute(
             "INSERT INTO app_metadata (key_name, total_records) VALUES (%s, %s) "
-            "ON DUPLICATE KEY UPDATE total_records = VALUES(total_records)",
+            "ON DUPLICATE KEY UPDATE total_records = VALUES(total_records)" + stamp,
             (key_name, total),
         )
         registry_code = {
