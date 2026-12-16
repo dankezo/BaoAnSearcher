@@ -374,7 +374,7 @@ def sync_vss(conn, state: dict, from_start: bool) -> int:
     return sent
 
 
-def sync_dav(conn, state: dict, from_start: bool) -> int:
+def sync_dav(conn, state: dict, from_start: bool, *, publish_meta=True) -> int:
     stamp = file_stamp(DAV_DB)
     entry = {"stamp": stamp, "sent": 0} if from_start or stamp is None else resume_cursor(state, "dav_drugs", stamp)
     last_id = 0 if from_start else int(entry.get("last_id") or 0)
@@ -409,12 +409,15 @@ def sync_dav(conn, state: dict, from_start: bool) -> int:
                     print(f"  dav … {sent:,}", flush=True)
         if batch:
             sent += _flush(conn, "dav_drugs", DAV_COLUMNS, batch)
+        if from_start and sent != con.execute('SELECT COUNT(*) FROM drugs').fetchone()[0]:
+            raise RuntimeError('DAV write did not cover the local catalog.')
         entry.update({"stamp": stamp, "last_id": last_id, "sent": sent, "done": True})
         _remember(state, "dav_drugs", entry)
     finally:
         con.close()
-    _write_meta(conn, "dav_total", "dav_drugs")
     refresh_dav_registration_counts(conn)
+    if publish_meta:
+        _write_meta(conn, "dav_total", "dav_drugs")
     print(f"dav done {sent:,}")
     return sent
 

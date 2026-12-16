@@ -8,6 +8,14 @@ from scripts import vss_daily
 
 
 class MorningDailyTest(unittest.TestCase):
+    def test_windows_backup_selects_only_unverified_sources(self):
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value.fetchall.return_value = [
+            ('MSC_BID','healthy',datetime(2026,12,15,18)),
+            ('MSC_PRICE','warning',datetime(2026,12,16,1)),
+            ('MSC_YCBG','healthy',datetime(2026,12,15,16))]
+        self.assertEqual(cloud_daily.pending_sources(conn,date(2026,12,16)), ['prices','ycbg','dav'])
+
     def test_vss_runs_on_sunday_instead_of_silently_reporting_a_skipped_day(self):
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value.fetchone.side_effect = [(datetime(2026, 11, 6), 'healthy'), (date(2026, 11, 6),)]

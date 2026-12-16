@@ -24,16 +24,30 @@ class DavDailyTest(unittest.TestCase):
         self.addCleanup(patch.stopall)
         self.meta = patch.object(daily.dav, 'meta_info', return_value={'complete': True, 'sourceTotal': 55005, 'skip': 55005}).start()
         self.publish = patch.object(daily, 'sync_dav', return_value=55005).start()
+        self.mark = patch.object(daily, '_write_meta').start()
 
     def test_complete_scan_is_published_then_count_is_verified(self):
         self.tool.Downloader.return_value.run.side_effect = lambda **kwargs: self.assertTrue(self.conn.close.called)
         result = daily.run(publish=True)
         self.assertEqual(daily.connect.call_count, 2, 'writer must reconnect after the long source scan')
-        self.publish.assert_called_once_with(self.conn, {}, True)
+        self.publish.assert_called_once_with(self.conn, {}, True, publish_meta=False)
+        self.mark.assert_called_once_with(self.conn, 'dav_total', 'dav_drugs')
         self.assertTrue(result['complete'])
         self.assertEqual(result['published_total'], 55005)
         saved = json.loads((Path(self.folder.name) / 'data/dav_daily_status.json').read_text(encoding='utf8'))
         self.assertEqual(saved['scanned'], 55005)
+
+    def test_concurrent_success_skips_duplicate_publish(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.cur.fetchone.side_effect = [(self.previous, 'healthy'), (now, 'healthy')]
+        self.assertTrue(daily.run(publish=True, daily=True)['skipped'])
+        self.publish.assert_not_called()
+
+    def test_partial_write_cannot_pass_using_historical_catalog_count(self):
+        self.publish.return_value = 55004
+        with self.assertRaisesRegex(RuntimeError, 'write incomplete'):
+            daily.run(publish=True)
+        self.mark.assert_not_called()
 
     def test_incomplete_or_empty_scan_cannot_publish(self):
         for info in [{'complete': False, 'skip': 500, 'sourceTotal': 55005}, {'complete': True, 'skip': 0, 'sourceTotal': 0}]:

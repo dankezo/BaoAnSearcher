@@ -5,7 +5,7 @@ $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive 
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 15) -ExecutionTimeLimit (New-TimeSpan -Minutes 50)
 foreach ($task in @(
     @{Name='BaoAnSearcher DAV Daily'; Script='run_dav_daily.ps1'; Times=@('04:30','05:45')},
-    @{Name='BaoAnSearcher Morning Dispatch'; Script='run_morning_dispatch.ps1'; Times=@('04:45','05:45')}
+    @{Name='BaoAnSearcher Morning Dispatch'; Script='run_morning_dispatch.ps1'; Times=@('05:00','06:23','08:47')}
 )) {
     $runner = Join-Path $PSScriptRoot $task.Script
     $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runner`"" -WorkingDirectory $projectRoot

@@ -1,8 +1,9 @@
 name: Daily public data crawl
 on:
   schedule:
-    - cron: '0 22 * * *' # 05:00 VN
-    - cron: '17 22 * * *' # 05:17 VN recovery; completed sources are skipped
+    - cron: '23 19 * * *' # 02:23 VN
+    - cron: '17 22 * * *' # 05:17 VN
+    - cron: '41 0 * * *' # 07:41 VN recovery, verified sources skip
   workflow_dispatch:
     inputs:
       only:
@@ -27,13 +28,13 @@ permissions:
 jobs:
   crawl:
     concurrency:
-      group: daily-public-${{ matrix.source }}
+      group: daily-public-${{ matrix.source }}${{ !contains(inputs.only || 'tenders,prices,ycbg,dav', matrix.source) && '-skip' || '' }}
       cancel-in-progress: false
     runs-on: ${{ matrix.source == 'dav' && 'windows-latest' || inputs.runner || 'ubuntu-latest' }}
     defaults:
       run:
         shell: bash
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.source == 'dav' && 90 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -73,8 +74,26 @@ jobs:
       - name: Verify MSC browser cooldown before updating data
         if: matrix.source == 'tenders' && contains(env.CRAWL_ONLY, matrix.source)
         run: python -m unittest tests.test_msc_browser_retry -q
-      - run: python scripts/crawl_ycbg.py --publish --daily
+      - name: Verify price SQL and partial-write protection
+        if: matrix.source == 'prices' && contains(env.CRAWL_ONLY, matrix.source)
+        run: python -m unittest tests.test_tidb_rows tests.test_cloud_crawl tests.test_morning_daily -q
+      - name: Reconcile official medicine RFQs
+        id: inventory
         if: matrix.source == 'ycbg' && contains(env.CRAWL_ONLY, matrix.source)
+        run: |
+          daily=()
+          if [ "$CRAWL_DAILY" = true ]; then daily=(--daily); fi
+          python scripts/reconcile_ycbg.py "${daily[@]}"
+      - name: Supplement RFQs by keyword
+        if: >-
+          !cancelled() && steps.ycbg_tests.outcome == 'success' &&
+          (steps.inventory.outcome == 'failure' || env.CRAWL_DAILY != 'true' || github.event.schedule == '41 0 * * *')
+        continue-on-error: true
+        run: |
+          if ! python scripts/crawl_ycbg.py --publish --daily; then
+            echo "::warning::Supplemental keyword scan incomplete. Official inventory status is separate."
+            exit 1
+          fi
       - name: Verify DAV before updating data
         if: matrix.source == 'dav' && contains(env.CRAWL_ONLY, matrix.source)
         run: python -m unittest tests.test_dav_daily -q
@@ -91,34 +110,6 @@ jobs:
         if: matrix.source != 'ycbg' && matrix.source != 'dav' && contains(env.CRAWL_ONLY, matrix.source)
         env:
           CRAWL_SOURCE: ${{ matrix.source }}
-  reconcile-ycbg:
-    needs: crawl
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || contains(inputs.only, 'ycbg')) }}
-    concurrency:
-      group: reconcile-medicine-rfqs
-      cancel-in-progress: false
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      TIDB_DATABASE_URL: ${{ secrets.TIDB_DATABASE_URL }}
-      TIDB_HOST: ${{ secrets.TIDB_HOST }}
-      TIDB_PORT: ${{ secrets.TIDB_PORT }}
-      TIDB_USER: ${{ secrets.TIDB_USER }}
-      TIDB_PASSWORD: ${{ secrets.TIDB_PASSWORD }}
-      TIDB_DATABASE: ${{ secrets.TIDB_DATABASE }}
-      CLOUDFLARE_CRAWL_WORKER_URL: ${{ secrets.CLOUDFLARE_CRAWL_WORKER_URL }}
-      CLOUDFLARE_CRAWL_WORKER_KEY: ${{ secrets.CLOUDFLARE_CRAWL_WORKER_KEY }}
-      CLOUDFLARE_YCBG_KEY: ${{ secrets.CLOUDFLARE_YCBG_KEY }}
-      PYTHONUNBUFFERED: '1'
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: pip install -r server/requirements.txt -r "test zone/procurement/requirements.txt"
-      - run: python -m playwright install --with-deps chromium
-      - run: python -m unittest tests.test_ycbg_reconcile -q
-      - run: python scripts/reconcile_ycbg.py
   analytics-snapshots:
     needs: crawl
     runs-on: ubuntu-latest

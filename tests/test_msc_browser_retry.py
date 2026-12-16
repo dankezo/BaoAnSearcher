@@ -79,7 +79,7 @@ class MscBrowserRetryTest(unittest.TestCase):
             response.json.return_value = {'page': {'content': [
                 {'id': identity, 'isMedicine': 1, 'publicDate': '2026-11-06'}], 'totalPages': 2}}
         env, request = self.invoke([first, self.response(429, 'browser_rate_limited', '20'), second])
-        with env, request as post, patch.object(cloud_browser.time, 'sleep') as sleep, patch.object(cloud_daily, 'normalize_tender', return_value=None), patch.object(cloud_daily, '_flush', return_value=0), patch.object(cloud_daily, 'crawl_scopes'), patch.object(cloud_daily, '_write_meta') as metadata:
+        with env, request as post, patch.object(cloud_browser.time, 'sleep') as sleep, patch.object(cloud_daily, '_flush', return_value=1), patch.object(cloud_daily, 'crawl_scopes'), patch.object(cloud_daily, '_write_meta') as metadata:
             cloud_daily.crawl_tender_pages(None, datetime(2026, 11, 4), None)
             self.assertEqual([item.kwargs['json']['page'] for item in post.call_args_list], [0, 1, 1])
             self.assertEqual(sleep.call_args_list, [call(15), call(20)])
@@ -120,8 +120,7 @@ class MscBrowserRetryTest(unittest.TestCase):
         page.expect_response.side_effect = guest_response
         with (env, request as post, patch.object(cloud_browser.time, 'sleep'),
               patch('playwright.sync_api.sync_playwright', spec=sync_playwright) as playwright,
-              patch.object(cloud_daily, 'normalize_tender', return_value=None),
-              patch.object(cloud_daily, '_flush', return_value=0) as flush,
+              patch.object(cloud_daily, '_flush', return_value=1) as flush,
               patch.object(cloud_daily, 'crawl_scopes'), patch.object(cloud_daily, '_write_meta') as metadata):
             playwright.return_value.__enter__.return_value.chromium.launch.return_value = browser
             cloud_daily.crawl_tenders(None, datetime(2026, 11, 4), None)
@@ -131,10 +130,24 @@ class MscBrowserRetryTest(unittest.TestCase):
             metadata.assert_called_once_with(None, 'msc_total', 'msc_tenders')
             browser.close.assert_called_once_with()
 
-    def test_worker_auth_and_quota_failures_leave_guest_path_idle(self):
+    def test_provider_budget_uses_public_portal_once_without_more_worker_calls(self):
+        from scripts import cloud_daily
+        for offline in (False, True):
+            env, request = self.invoke([self.response(429,'daily_msc_browser_budget_reached')])
+            with env, request as post, patch.object(cloud_daily, 'crawl_tenders_as_guest', return_value=42) as guest:
+                if offline:
+                    guest.side_effect = cloud_daily.MscGuestUnavailable
+                    with self.assertRaises(cloud_daily.MscGuestUnavailable):
+                        cloud_daily.crawl_tenders(None, datetime(2026,11,4), None)
+                else:
+                    self.assertEqual(cloud_daily.crawl_tenders(None, datetime(2026,11,4), None), 42)
+                guest.assert_called_once()
+                post.assert_called_once()
+
+    def test_worker_auth_and_unspecified_limits_leave_guest_path_idle(self):
         from scripts import cloud_daily
 
-        for status, code in ((401, 'unauthorized'), (403, 'forbidden'), (429, 'daily_msc_browser_budget_reached')):
+        for status, code in ((401, 'unauthorized'), (403, 'forbidden'), (429, 'unknown_limit')):
             env, request = self.invoke([self.response(status, code)])
             with (self.subTest(status=status), env, request,
                   patch.object(cloud_daily, 'crawl_tenders_as_guest') as guest,
